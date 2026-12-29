@@ -24,6 +24,7 @@ received = {p: 0 for p in PEERS}                # number of the last message acc
 
 log = []                                        # chat messages in the order this node received them
 lamport = 0
+vector = {n: 0 for n in [NODE_ID, *PEERS]}      # vector clock: events this node knows about, per node
 
 
 # --- network between the nodes: every channel is reliable, in order and without duplicates ---
@@ -73,7 +74,8 @@ def say(text):
     global lamport
     with lock:
         lamport += 1
-        message = {"text": text, "from": NODE_ID, "lamport": lamport}
+        vector[NODE_ID] += 1
+        message = {"text": text, "from": NODE_ID, "lamport": lamport, "vc": dict(vector)}
         log.append(message)
         broadcast("chat", message)
         return message
@@ -82,6 +84,9 @@ def say(text):
 def on_chat(sender_id, message):
     global lamport
     lamport = max(lamport, message["lamport"]) + 1
+    for node, count in message["vc"].items():
+        vector[node] = max(vector[node], count)
+    vector[NODE_ID] += 1
     log.append(message)
 
 
