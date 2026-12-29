@@ -22,7 +22,9 @@ outbox = {p: queue.Queue() for p in PEERS}      # messages that wait for deliver
 sent = {p: 0 for p in PEERS}                    # number of the last message queued for each peer
 received = {p: 0 for p in PEERS}                # number of the last message accepted from each peer
 
-log = []                                        # chat messages in the order this node received them
+log = []                                        # chat messages in the order this node showed them
+shown = {n: 0 for n in [NODE_ID, *PEERS]}       # how many messages from each node are in the log
+waiting = []                                    # messages that arrived before something they depend on
 lamport = 0
 vector = {n: 0 for n in [NODE_ID, *PEERS]}      # vector clock: events this node knows about, per node
 
@@ -76,18 +78,36 @@ def say(text):
         lamport += 1
         vector[NODE_ID] += 1
         message = {"text": text, "from": NODE_ID, "lamport": lamport, "vc": dict(vector)}
-        log.append(message)
-        broadcast("chat", message)
+        broadcast("chat", {"message": message, "seen": dict(shown)})
+        show(message)
         return message
 
 
-def on_chat(sender_id, message):
+def show(message):
+    log.append(message)
+    shown[message["from"]] += 1
+
+
+def on_chat(peer, data):
+    """Show every waiting message whose causes are in the log. Each one may unblock others: start again."""
+    waiting.append(data)
+    while ready := next((w for w in waiting if is_ready(w["seen"])), None):
+        waiting.remove(ready)
+        tick(ready["message"])
+        show(ready["message"])
+
+
+def is_ready(seen):
+    return all(shown[node] >= count for node, count in seen.items())
+
+
+def tick(message):
+    """Both clocks count a message when it is shown, not while it waits."""
     global lamport
     lamport = max(lamport, message["lamport"]) + 1
     for node, count in message["vc"].items():
         vector[node] = max(vector[node], count)
     vector[NODE_ID] += 1
-    log.append(message)
 
 
 HANDLERS = {"chat": on_chat}
