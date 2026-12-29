@@ -1,13 +1,98 @@
-"""One node. Start from this file or replace it: any language is fine, only the HTTP API counts."""
+"""One node of the chat. Three copies run as node-a, node-b and node-c.
+
+Nodes talk to each other with POST /internal over HTTP. Every peer has its own queue and its own
+sender thread, so a peer that cannot be reached never blocks a client or the other peer.
+"""
+import http.client
 import json
 import os
+import queue
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
-PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
+NODE_ID = os.environ["NODE_ID"]                                 # e.g. "node-a"
+PEERS = {p.split(":")[0]: p for p in os.environ["PEERS"].split(",")}    # {"node-b": "node-b:8000", ...}
 
+TIMEOUT = 1.0           # a cut network does not refuse connections, it hangs
+RETRY_DELAY = 0.2
+
+lock = threading.Lock()                         # protects all state below
+outbox = {p: queue.Queue() for p in PEERS}      # messages that wait for delivery, in sending order
+sent = {p: 0 for p in PEERS}                    # number of the last message queued for each peer
+received = {p: 0 for p in PEERS}                # number of the last message accepted from each peer
+
+log = []                                        # chat messages in the order this node received them
+lamport = 0
+
+
+# --- network between the nodes: every channel is reliable, in order and without duplicates ---
+
+def send(peer, kind, data):
+    """Queue a message for one peer. Call with the lock held, so the queue has the order of the events."""
+    sent[peer] += 1
+    outbox[peer].put(json.dumps({"from": NODE_ID, "seq": sent[peer], "kind": kind, "data": data}))
+
+
+def broadcast(kind, data):
+    for peer in PEERS:
+        send(peer, kind, data)
+
+
+def sender(peer):
+    """Deliver the queue of one peer. The next message goes out only after the peer confirmed this one."""
+    while True:
+        message = outbox[peer].get()
+        while not post(PEERS[peer], message):
+            time.sleep(RETRY_DELAY)
+
+
+def post(address, message):
+    connection = http.client.HTTPConnection(address, timeout=TIMEOUT)
+    try:
+        connection.request("POST", "/internal", message, {"Content-Type": "application/json"})
+        return connection.getresponse().status == 200
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
+def receive(message):
+    """Handle a message from a peer. If our confirmation got lost, the peer sends it again: ignore it."""
+    with lock:
+        if message["seq"] <= received[message["from"]]:
+            return
+        received[message["from"]] = message["seq"]
+        HANDLERS[message["kind"]](message["from"], message["data"])
+
+
+# --- chat ---
+
+def say(text):
+    global lamport
+    with lock:
+        lamport += 1
+        message = {"text": text, "from": NODE_ID, "lamport": lamport}
+        log.append(message)
+        broadcast("chat", message)
+        return message
+
+
+def on_chat(sender_id, message):
+    global lamport
+    lamport = max(lamport, message["lamport"]) + 1
+    log.append(message)
+
+
+HANDLERS = {"chat": on_chat}
+
+
+# --- HTTP API ---
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 10                                # drop connections that hang after a network cut
+
     def reply(self, status, body):
         data = json.dumps(body).encode()
         self.send_response(status)
@@ -22,10 +107,19 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
-        self.reply(404, {"error": "not implemented"})       # TODO: /log (Part 1), /kv/<key> (Part 4)
+        if self.path == "/log":
+            with lock:
+                messages = list(log)
+            return self.reply(200, {"messages": messages})
+        self.reply(404, {"error": "not found"})
 
     def do_POST(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /say (Part 1)
+        if self.path == "/internal":
+            receive(self.body())
+            return self.reply(200, {})
+        if self.path == "/say":
+            return self.reply(200, say(self.body()["text"]))
+        self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
         self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
@@ -34,4 +128,11 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+class Server(ThreadingHTTPServer):
+    request_queue_size = 128
+
+
+if __name__ == "__main__":
+    for name in PEERS:
+        threading.Thread(target=sender, args=(name,), daemon=True).start()
+    Server(("0.0.0.0", 8000), Handler).serve_forever()
