@@ -16,13 +16,14 @@ from urllib.parse import unquote
 NODE_ID = os.environ["NODE_ID"]                                 # e.g. "node-a"
 PEERS = {p.split(":")[0]: p for p in os.environ["PEERS"].split(",")}    # {"node-b": "node-b:8000", ...}
 
+RUN_ID = uuid.uuid4().hex                       # new after every restart, because the numbering starts again
 TIMEOUT = 1.0           # a cut network does not refuse connections, it hangs
 RETRY_DELAY = 0.2
 
 lock = threading.Lock()                         # protects all state below
 outbox = {p: queue.Queue() for p in PEERS}      # messages that wait for delivery, in sending order
 sent = {p: 0 for p in PEERS}                    # number of the last message queued for each peer
-received = {p: 0 for p in PEERS}                # number of the last message accepted from each peer
+received = {}                                   # run id of a peer -> number of the last message accepted from it
 
 log = []                                        # chat messages in the order this node showed them
 shown = {n: 0 for n in [NODE_ID, *PEERS]}       # how many messages from each node are in the log
@@ -42,7 +43,7 @@ vector = {n: 0 for n in [NODE_ID, *PEERS]}      # vector clock: events this node
 def send(peer, kind, data):
     """Queue a message for one peer. Call with the lock held, so the queue has the order of the events."""
     sent[peer] += 1
-    outbox[peer].put(json.dumps({"from": NODE_ID, "seq": sent[peer], "kind": kind, "data": data}))
+    outbox[peer].put(json.dumps({"from": NODE_ID, "run": RUN_ID, "seq": sent[peer], "kind": kind, "data": data}))
 
 
 def broadcast(kind, data):
@@ -72,9 +73,9 @@ def post(address, message):
 def receive(message):
     """Handle a message from a peer. If our confirmation got lost, the peer sends it again: ignore it."""
     with lock:
-        if message["seq"] <= received[message["from"]]:
+        if message["seq"] <= received.get(message["run"], 0):
             return
-        received[message["from"]] = message["seq"]
+        received[message["run"]] = message["seq"]
         HANDLERS[message["kind"]](message["from"], message["data"])
 
 
