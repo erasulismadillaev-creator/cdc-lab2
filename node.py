@@ -1,4 +1,4 @@
-"""One node of the chat and the store. Three copies run as node-a, node-b and node-c.
+"""One node of the chat, the store and the bank. Three copies run as node-a, node-b and node-c.
 
 Nodes talk to each other with POST /internal over HTTP. Every peer has its own queue and its own
 sender thread, so a peer that cannot be reached never blocks a client or the other peer.
@@ -9,6 +9,7 @@ import os
 import queue
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
@@ -29,6 +30,9 @@ waiting = []                                    # messages that arrived before s
 
 store = {}                                      # key -> versions [{"value": ..., "vc": {...}}]
 writes = {}                                     # key -> highest counter this node has used for the key
+
+balance = 1000
+snapshots = {}                                  # id -> {"balance", "in_flight", "open": channels still recorded}
 lamport = 0
 vector = {n: 0 for n in [NODE_ID, *PEERS]}      # vector clock: events this node knows about, per node
 
@@ -143,7 +147,54 @@ def covers(x, y):
     return all(x.get(node, 0) >= count for node, count in y.items())
 
 
-HANDLERS = {"chat": on_chat, "version": on_version}
+# --- bank account and Chandy-Lamport snapshot ---
+
+def transfer(peer, amount):
+    global balance
+    with lock:
+        if amount > balance:
+            return False
+        balance -= amount
+        send(peer, "money", amount)
+        return True
+
+
+def on_money(peer, amount):
+    global balance
+    balance += amount
+    for snapshot in snapshots.values():
+        if peer in snapshot["open"]:            # sent before the peer's snapshot, arrived after ours
+            snapshot["in_flight"][peer].append(amount)
+
+
+def start_snapshot():
+    with lock:
+        snapshot_id = uuid.uuid4().hex
+        record(snapshot_id)
+        return snapshot_id
+
+
+def record(snapshot_id):
+    """Save the balance and send markers in one step: no transfer can get between them in the queue."""
+    snapshots[snapshot_id] = {"balance": balance, "in_flight": {p: [] for p in PEERS}, "open": set(PEERS)}
+    broadcast("marker", snapshot_id)
+
+
+def on_marker(peer, snapshot_id):
+    """Everything the peer sent before its snapshot is here now, because channels keep the order."""
+    if snapshot_id not in snapshots:
+        record(snapshot_id)
+    snapshots[snapshot_id]["open"].discard(peer)
+
+
+def read_snapshot(snapshot_id):
+    with lock:
+        s = snapshots.get(snapshot_id)
+        return s and {"done": not s["open"], "balance": s["balance"],
+                      "in_flight": {p: list(amounts) for p, amounts in s["in_flight"].items()}}
+
+
+HANDLERS = {"chat": on_chat, "version": on_version, "money": on_money, "marker": on_marker}
 
 
 # --- HTTP API ---
@@ -173,6 +224,11 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 versions = list(store.get(unquote(self.path[4:]), []))
             return self.reply(200, {"versions": versions})
+        if self.path == "/balance":
+            return self.reply(200, {"balance": balance})
+        if self.path.startswith("/snapshot/"):
+            snapshot = read_snapshot(self.path[len("/snapshot/"):])
+            return self.reply(200, snapshot) if snapshot else self.reply(404, {"error": "unknown snapshot"})
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
@@ -181,6 +237,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {})
         if self.path == "/say":
             return self.reply(200, say(self.body()["text"]))
+        if self.path == "/transfer":
+            body = self.body()
+            peer, amount = body.get("to"), body.get("amount")
+            if peer not in PEERS or type(amount) is not int or amount <= 0:
+                return self.reply(400, {"error": "to must be another node, amount a positive integer"})
+            if not transfer(peer, amount):
+                return self.reply(409, {"error": "not enough money"})
+            return self.reply(200, {"ok": True})
+        if self.path == "/snapshot":
+            return self.reply(200, {"id": start_snapshot()})
         self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
