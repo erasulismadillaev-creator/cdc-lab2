@@ -1,4 +1,4 @@
-"""One node of the chat. Three copies run as node-a, node-b and node-c.
+"""One node of the chat and the store. Three copies run as node-a, node-b and node-c.
 
 Nodes talk to each other with POST /internal over HTTP. Every peer has its own queue and its own
 sender thread, so a peer that cannot be reached never blocks a client or the other peer.
@@ -10,6 +10,7 @@ import queue
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
 
 NODE_ID = os.environ["NODE_ID"]                                 # e.g. "node-a"
 PEERS = {p.split(":")[0]: p for p in os.environ["PEERS"].split(",")}    # {"node-b": "node-b:8000", ...}
@@ -25,6 +26,9 @@ received = {p: 0 for p in PEERS}                # number of the last message acc
 log = []                                        # chat messages in the order this node showed them
 shown = {n: 0 for n in [NODE_ID, *PEERS]}       # how many messages from each node are in the log
 waiting = []                                    # messages that arrived before something they depend on
+
+store = {}                                      # key -> versions [{"value": ..., "vc": {...}}]
+writes = {}                                     # key -> highest counter this node has used for the key
 lamport = 0
 vector = {n: 0 for n in [NODE_ID, *PEERS]}      # vector clock: events this node knows about, per node
 
@@ -110,7 +114,36 @@ def tick(message):
     vector[NODE_ID] += 1
 
 
-HANDLERS = {"chat": on_chat}
+# --- replicated store ---
+
+def put(key, value, context):
+    with lock:
+        # Never reuse a counter, even if the context is old or empty: two versions would get the same clock.
+        writes[key] = max(writes.get(key, 0), context.get(NODE_ID, 0)) + 1
+        version = {"value": value, "vc": {**context, NODE_ID: writes[key]}}
+        add_version(key, version)
+        broadcast("version", {"key": key, "version": version})
+        return version
+
+
+def on_version(peer, data):
+    add_version(data["key"], data["version"])
+
+
+def add_version(key, new):
+    """Keep only versions that no other version replaces. The arrival order does not change the result."""
+    versions = store.get(key, [])
+    if any(covers(old["vc"], new["vc"]) for old in versions):
+        return                                  # we already have this version or a newer one
+    store[key] = [old for old in versions if not covers(new["vc"], old["vc"])] + [new]
+
+
+def covers(x, y):
+    """True if clock x is equal to y or after it."""
+    return all(x.get(node, 0) >= count for node, count in y.items())
+
+
+HANDLERS = {"chat": on_chat, "version": on_version}
 
 
 # --- HTTP API ---
@@ -136,6 +169,10 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 messages = list(log)
             return self.reply(200, {"messages": messages})
+        if self.path.startswith("/kv/"):
+            with lock:
+                versions = list(store.get(unquote(self.path[4:]), []))
+            return self.reply(200, {"versions": versions})
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
@@ -147,7 +184,10 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        if self.path.startswith("/kv/"):
+            body = self.body()
+            return self.reply(200, put(unquote(self.path[4:]), body["value"], body.get("context") or {}))
+        self.reply(404, {"error": "not found"})
 
     def log_message(self, *args):
         pass
